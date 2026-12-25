@@ -70,18 +70,29 @@ When `require_images` is `true`, the tool fails if no image URL is provided or n
 
 The tool returns:
 
-- `artifact.capability_artifact_id` — reference ID for the generated PDF
-- `artifact.filename` — output filename
-- `artifact.mime_type` — MIME type (application/pdf)
+- `artifact.artifact_id` — the PDF as a file of the conversation; it is shown to the
+  person with your reply, as a file they can open
+- `artifact.filename`, `artifact.mime_type`
+- `meta.images_requested`, `meta.images_added`, `meta.images_left_out` and
+  `meta.image_errors` — which pictures made it into the document, and why the others
+  did not
 - `meta.quality_errors` / `meta.quality_warnings` — quality gate diagnostics
 
-Use this `capability_artifact_id` when asking another agent/tool to perform follow-up
-actions with the generated file.
+After the call, reply in one or two plain sentences: what the document holds and what
+is missing. Never put the tool result, its fields or the `artifact_id` into the reply.
+
+Pictures:
+
+- `image_urls` are fetched from the web. Pictures that are already files of the
+  conversation (a tool result or the person's message gave their `artifact_id`) are
+  passed as `attachments: [{"artifact_id": "…"}]` instead.
+- A document takes at most 8 pictures; the cover picture is one of them.
+- When the person asked to see pictures, not for a document, do not make a PDF.
 
 For downstream handoff:
 
-- Treat `capability_artifact_id` as a generic file reference.
-- Pass it to the receiving tool/agent using its expected attachment/file field.
+- To send or mail the PDF, pass `attachments: [{"artifact_id": "…"}]` to the tool of
+  the skill that sends, with the id exactly as this tool's result gave it.
 - Do not say handoff is unavailable without checking available tools first.
 - Do not assume a specific marketplace agent name is installed.
 

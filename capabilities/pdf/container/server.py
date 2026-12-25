@@ -12,6 +12,8 @@ import re
 import signal
 import socket
 import sys
+import threading
+import time
 from datetime import datetime, timezone
 from concurrent import futures
 from urllib.parse import urlparse
@@ -35,7 +37,12 @@ logging.basicConfig(
 log = logging.getLogger("pdf")
 
 GRPC_PORT = 50051
-MAX_IMAGES = 6
+# Pictures in one document, the cover included.
+MAX_IMAGES = 8
+# Files the server handed over for a call (pictures to place), until used.
+MAX_UPLOADS = 16
+MAX_UPLOAD_BYTES = 12 * 1024 * 1024
+UPLOAD_SECONDS = 10 * 60
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 12
 MAX_OUTPUT_ARTIFACT_BYTES = 5 * 1024 * 1024
@@ -132,15 +139,82 @@ def _fetch_image(url: str) -> bytes:
             raise ValueError("Image is too large")
         buf.write(chunk)
 
-    # Normalize to a compact RGB JPEG to keep final PDF size reasonable.
-    buf.seek(0)
-    with PilImage.open(buf) as img:
-        if img.mode != "RGB":
-            img = img.convert("RGB")
-        img.thumbnail((1400, 1000))
-        out = io.BytesIO()
-        img.save(out, format="JPEG", quality=78, optimize=True)
-        return out.getvalue()
+    return _normalize_image(buf.getvalue())
+
+
+def _normalize_image(data: bytes) -> bytes:
+    """A compact RGB JPEG, to keep the PDF's size reasonable.  Raises when
+    the bytes are not a picture, whatever their name or type says."""
+    PilImage.MAX_IMAGE_PIXELS = 40_000_000
+    try:
+        with PilImage.open(io.BytesIO(data)) as img:
+            if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:
+                rgba = img.convert("RGBA")
+                flat = PilImage.new("RGB", rgba.size, "white")
+                flat.paste(rgba, mask=rgba.split()[-1])
+                img = flat
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            img.thumbnail((1400, 1000))
+            out = io.BytesIO()
+            img.save(out, format="JPEG", quality=78, optimize=True)
+            return out.getvalue()
+    except Exception as exc:
+        raise ValueError("it is not a picture that can be placed in a document") from exc
+
+
+SELU_TOO_OLD = (
+    "This Selu is too old to hand files of the conversation to the document skill: "
+    "update Selu, or pass the pictures as image_urls."
+)
+
+
+def _collect_images(args: dict, uploads: dict) -> tuple[list[tuple[str, bytes]], list[str], int, int]:
+    """The pictures of a document, in the order they were named: files of
+    the conversation first, then addresses.  Returns the pictures (caption,
+    JPEG), why each missing one is missing, how many were asked for and how
+    many were left out because a document takes MAX_IMAGES at most."""
+    wanted: list[tuple[str, str, str]] = []
+    attachments = args.get("attachments")
+    if isinstance(attachments, list):
+        for entry in attachments:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("filename") or "file")
+            given = entry.get("capability_artifact_id")
+            if not given:
+                if entry.get("artifact_id"):
+                    raise ValueError(SELU_TOO_OLD)
+                continue
+            wanted.append(("file", str(given), name))
+    image_urls = args.get("image_urls")
+    if isinstance(image_urls, list):
+        for image_url in image_urls:
+            if isinstance(image_url, str) and image_url.strip():
+                wanted.append(("url", image_url.strip(), image_url.strip()))
+
+    cover = 1 if str(args.get("cover_image_url") or "").strip() else 0
+    room = max(0, MAX_IMAGES - cover)
+    images: list[tuple[str, bytes]] = []
+    errors: list[str] = []
+    for index, (kind, value, name) in enumerate(wanted[:room]):
+        try:
+            if kind == "file":
+                held = uploads.pop(value, None)
+                if held is None:
+                    raise ValueError("the file is no longer available; pass it again")
+                images.append((name, _normalize_image(held["data"])))
+            else:
+                images.append((name, _fetch_image(value)))
+        except Exception as exc:
+            errors.append(f"image {index + 1} ({name[:120]}): {exc}")
+    left_out = len(wanted) - min(len(wanted), room)
+    if left_out:
+        errors.append(
+            f"{left_out} picture(s) were left out: a document takes at most {MAX_IMAGES} pictures, "
+            "the cover picture included. Make a second document for them, or choose fewer."
+        )
+    return images, errors, len(wanted) + cover, left_out
 
 
 HTML_TEMPLATE = Template("""\
@@ -1022,7 +1096,7 @@ def _normalize_sections(raw_sections) -> tuple[list[dict[str, str]], dict]:
     return normalized_sections, stats
 
 
-def _build_pdf(args: dict) -> tuple[bytes, dict]:
+def _build_pdf(args: dict, uploads: dict | None = None) -> tuple[bytes, dict]:
     title = (args.get("title") or "").strip()
     sections = args.get("sections")
     summary = (args.get("summary") or "").strip()
@@ -1089,7 +1163,12 @@ def _build_pdf(args: dict) -> tuple[bytes, dict]:
             section_stats["text_sections_derived_count"],
         )
 
-    if require_images and (
+    # Pictures handed over as files of the conversation count as pictures.
+    has_files = isinstance(args.get("attachments"), list) and any(
+        isinstance(entry, dict) and (entry.get("capability_artifact_id") or entry.get("artifact_id"))
+        for entry in args["attachments"]
+    )
+    if require_images and not has_files and (
         not isinstance(image_urls, list)
         or not any(isinstance(src, str) and src.strip() for src in image_urls)
     ):
@@ -1109,7 +1188,7 @@ def _build_pdf(args: dict) -> tuple[bytes, dict]:
         source_urls,
         template,
         require_images,
-        image_urls,
+        ["a file of the conversation"] if has_files and not image_urls else image_urls,
     )
     if strict_mode and quality["errors"]:
         raise ValueError("quality validation failed: %s" % "; ".join(quality["errors"]))
@@ -1118,17 +1197,9 @@ def _build_pdf(args: dict) -> tuple[bytes, dict]:
         filename = f"{filename}.pdf"
 
     # --- Fetch images ---
-    downloaded_images = []
-    image_errors = []
-    if isinstance(image_urls, list):
-        for idx, image_url in enumerate(image_urls[:MAX_IMAGES]):
-            if not isinstance(image_url, str) or not image_url.strip():
-                continue
-            try:
-                data = _fetch_image(image_url.strip())
-                downloaded_images.append((image_url.strip(), data))
-            except Exception as e:
-                image_errors.append(f"image {idx + 1}: {e}")
+    downloaded_images, image_errors, images_requested, images_left_out = _collect_images(
+        dict(args, image_urls=image_urls), uploads if uploads is not None else {}
+    )
 
     if not downloaded_images and require_images and strict_mode:
         image_error_text = "; ".join(image_errors) if image_errors else "no downloadable image"
@@ -1137,12 +1208,15 @@ def _build_pdf(args: dict) -> tuple[bytes, dict]:
     # --- Fetch cover image ---
     cover_image_url = (args.get("cover_image_url") or "").strip()
     cover_image_b64 = None
+    cover_fetched = False
     if cover_image_url:
         try:
             data = _fetch_image(cover_image_url)
             cover_image_b64 = "data:image/jpeg;base64," + base64.b64encode(data).decode()
+            cover_fetched = True
         except Exception as e:
             log.warning("cover image failed: %s", e)
+            image_errors.append(f"cover picture: {e}")
     # If no explicit cover image but we have downloaded images, use first as cover.
     if not cover_image_b64 and downloaded_images:
         cover_image_b64 = "data:image/jpeg;base64," + base64.b64encode(downloaded_images[0][1]).decode()
@@ -1182,8 +1256,9 @@ def _build_pdf(args: dict) -> tuple[bytes, dict]:
         "strict_mode": strict_mode,
         "require_images": require_images,
         "sections_count": len(normalized_sections),
-        "images_requested": len(image_urls) if isinstance(image_urls, list) else 0,
-        "images_added": len(downloaded_images),
+        "images_requested": images_requested,
+        "images_added": len(downloaded_images) + (1 if cover_fetched else 0),
+        "images_left_out": images_left_out,
         "image_errors": image_errors,
         "quality_errors": quality["errors"],
         "quality_warnings": quality["warnings"],
@@ -1194,6 +1269,8 @@ def _build_pdf(args: dict) -> tuple[bytes, dict]:
 class CapabilityServicer(capability_pb2_grpc.CapabilityServicer):
     def __init__(self):
         self._output_artifacts: dict[str, dict] = {}
+        self._uploads: dict[str, dict] = {}
+        self._lock = threading.Lock()
 
     def Healthcheck(self, request, context):
         return capability_pb2.HealthResponse(ready=True, message="pdf capability ready")
@@ -1207,7 +1284,7 @@ class CapabilityServicer(capability_pb2_grpc.CapabilityServicer):
 
         try:
             args = json.loads(request.args_json) if request.args_json else {}
-            pdf_bytes, meta = _build_pdf(args)
+            pdf_bytes, meta = _build_pdf(args, self._uploads)
             if len(pdf_bytes) > MAX_OUTPUT_ARTIFACT_BYTES:
                 return capability_pb2.InvokeResponse(
                     error=(
@@ -1245,10 +1322,33 @@ class CapabilityServicer(capability_pb2_grpc.CapabilityServicer):
             yield capability_pb2.InvokeChunk(data=resp.result_json, done=True)
 
     def UploadInputArtifact(self, request_iterator, context):
-        # PDF capability does not consume input artifacts.
-        return capability_pb2.UploadInputArtifactResponse(
-            error="UploadInputArtifact is not supported by pdf capability"
-        )
+        """A file of the conversation (a picture to place in a document)."""
+        data = bytearray()
+        filename, mime_type = "", ""
+        for chunk in request_iterator:
+            filename = filename or chunk.filename
+            mime_type = mime_type or chunk.mime_type
+            data.extend(chunk.data)
+            if len(data) > MAX_UPLOAD_BYTES:
+                return capability_pb2.UploadInputArtifactResponse(
+                    error=f"The file is larger than the document skill takes ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB)."
+                )
+        if not data:
+            return capability_pb2.UploadInputArtifactResponse(error="The file is empty.")
+        now = time.monotonic()
+        artifact_id = "in-" + uuid4().hex
+        with self._lock:
+            for known in [key for key, held in self._uploads.items() if held["until"] < now]:
+                del self._uploads[known]
+            while len(self._uploads) >= MAX_UPLOADS:
+                del self._uploads[next(iter(self._uploads))]
+            self._uploads[artifact_id] = {
+                "data": bytes(data),
+                "filename": filename,
+                "mime_type": mime_type,
+                "until": now + UPLOAD_SECONDS,
+            }
+        return capability_pb2.UploadInputArtifactResponse(capability_artifact_id=artifact_id)
 
     def DownloadOutputArtifact(self, request, context):
         artifact_id = request.capability_artifact_id

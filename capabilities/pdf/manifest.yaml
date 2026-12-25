@@ -10,8 +10,12 @@ tools:
       (plain text). In content, use paragraph blocks separated by blank lines,
       list items with "-" or "*", markdown tables, blockquotes ("> text") for
       callout boxes, and **bold**/​*italic* for emphasis. Supports template-aware
-      quality checks via `template` and `strict_mode`. Returns an artifact
-      reference that can be attached in later email tool calls.
+      quality checks via `template` and `strict_mode`. The PDF is handed to
+      the conversation as a file and shown to the person with your reply:
+      answer with a sentence about it, never with the result itself. Its
+      artifact_id can be passed under `attachments` to a tool of another
+      skill to send or mail it. Use it when a document was asked for; when
+      the person asked to see pictures, show the pictures instead.
     input_schema:
       type: object
       properties:
@@ -60,9 +64,20 @@ tools:
             type: string
         image_urls:
           type: array
-          description: "Optional list of image URLs to download and place in the PDF"
+          description: "Optional list of image URLs to download and place in the PDF. With the cover picture and attachments, at most 8 pictures; the result names what was left out and why."
           items:
             type: string
+        attachments:
+          type: array
+          description: "Pictures that are already files of the conversation, to place in the PDF: [{artifact_id: '...'}] with the id as a tool result or the person's message gave it."
+          items:
+            type: object
+            properties:
+              artifact_id:
+                type: string
+                description: "The file's id in the conversation."
+            required:
+              - artifact_id
         author:
           type: string
           description: "Optional author line"
@@ -73,7 +88,8 @@ tools:
         - title
         - sections
     recommended_policy: allow
-    terminal_on_success: true
+    # No terminal_on_success: the tool's result is data, and a reply has to
+    # be a sentence. The Selu writes it after the call.
 
 network:
   mode: any

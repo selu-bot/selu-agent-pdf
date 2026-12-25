@@ -72,18 +72,30 @@ Bei `require_images: true` fuehrt das Fehlen gueltiger/ladbarer Bilder ebenfalls
 
 Das Tool liefert:
 
-- `artifact.capability_artifact_id` — Referenz-ID fuer das erzeugte PDF
-- `artifact.filename` — Dateiname
-- `artifact.mime_type` — MIME-Typ (application/pdf)
+- `artifact.artifact_id` — das PDF als Datei der Unterhaltung; es wird der Person mit
+  deiner Antwort gezeigt, als Datei, die sie oeffnen kann
+- `artifact.filename`, `artifact.mime_type`
+- `meta.images_requested`, `meta.images_added`, `meta.images_left_out` und
+  `meta.image_errors` — welche Bilder ins Dokument kamen und warum die anderen nicht
 - `meta.quality_errors` / `meta.quality_warnings` — Diagnosen der Qualitaetspruefung
 
-Diese `capability_artifact_id` kannst du spaeter fuer Folgeaktionen mit der erzeugten Datei
-verwenden.
+Nach dem Aufruf mit ein, zwei einfachen Saetzen antworten: was das Dokument enthaelt
+und was fehlt. Nie das Tool-Ergebnis, seine Felder oder die `artifact_id` in die
+Antwort schreiben.
+
+Bilder:
+
+- `image_urls` werden aus dem Web geholt. Bilder, die schon Dateien der Unterhaltung
+  sind (ein Tool-Ergebnis oder die Nachricht der Person nannte ihre `artifact_id`),
+  stattdessen als `attachments: [{"artifact_id": "…"}]` uebergeben.
+- Ein Dokument nimmt hoechstens 8 Bilder auf; das Titelbild ist eines davon.
+- Wollte die Person Bilder sehen und kein Dokument, kein PDF erzeugen.
 
 Fuer die Weitergabe:
 
-- `capability_artifact_id` als generische Datei-Referenz behandeln.
-- An den Ziel-Agent/Tool im erwarteten Datei-/Anhangsfeld weitergeben.
+- Zum Senden oder Mailen des PDFs `attachments: [{"artifact_id": "…"}]` an das
+  Werkzeug der Faehigkeit geben, die sendet, mit der ID genau so, wie das Ergebnis
+  dieses Tools sie nannte.
 - Nicht ohne Pruefung behaupten, dass die Uebergabe nicht verfuegbar ist.
 - Keinen bestimmten Marketplace-Agent als vorhanden annehmen.
 
